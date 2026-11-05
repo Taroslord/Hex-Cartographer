@@ -288,6 +288,14 @@ const pathLayerOf = (p) => (Number.isInteger(p.pathLayer) ? p.pathLayer : PATH_L
 // 'edge' = along hex borders (corner graph), 'both' = mixed (Phase C). Missing = 'center'.
 const PATH_ROUTE_MODES = ['center', 'edge', 'both'];
 const PATH_ROUTE_DEFAULT = 'center';
+// A waypoint the user moved or placed is a fresh decision, so it keeps no memory of where
+// a mode switch once took it from — otherwise switching back would pull it to its old spot.
+function movePathNode(wp, q, r) {
+    wp.q = q; wp.r = r;
+    delete wp.homeCenter;
+    delete wp.homeCorner;
+}
+
 const routeModeOf = (p) => (PATH_ROUTE_MODES.includes(p.routeMode) ? p.routeMode : PATH_ROUTE_DEFAULT);
 
 // Effective taper of a river end: the per-end override (waypoint.round) if set, else the path default
@@ -10446,10 +10454,7 @@ class HexCartographerView extends ItemView {
                         if (curQ !== currentHex.q || curR !== currentHex.r) {
                             this.pushHistoryIfNeeded();
                             this.roadSettings.insertAfter = this.roadDragIndex.idx; // dragged point becomes active
-                            this.roadDragIndex.group.forEach(i => {
-                                road.waypoints[i].q = currentHex.q;
-                                road.waypoints[i].r = currentHex.r;
-                            });
+                            this.roadDragIndex.group.forEach(i => movePathNode(road.waypoints[i], currentHex.q, currentHex.r));
                             this.render();
                         }
                     }
@@ -10462,10 +10467,7 @@ class HexCartographerView extends ItemView {
                         if (curQ !== currentHex.q || curR !== currentHex.r) {
                             this.pushHistoryIfNeeded();
                             this.riverSettings.insertAfter = this.riverDragIndex.idx; // dragged point becomes active
-                            this.riverDragIndex.group.forEach(i => {
-                                river.waypoints[i].q = currentHex.q;
-                                river.waypoints[i].r = currentHex.r;
-                            });
+                            this.riverDragIndex.group.forEach(i => movePathNode(river.waypoints[i], currentHex.q, currentHex.r));
                             this.render();
                         }
                     }
@@ -10948,10 +10950,7 @@ class HexCartographerView extends ItemView {
                             if (curQ !== currentHex.q || curR !== currentHex.r) {
                                 this.pushHistoryIfNeeded();
                                 this.roadSettings.insertAfter = this.roadDragIndex.idx; // dragged point becomes active
-                                this.roadDragIndex.group.forEach(i => {
-                                    road.waypoints[i].q = currentHex.q;
-                                    road.waypoints[i].r = currentHex.r;
-                                });
+                                this.roadDragIndex.group.forEach(i => movePathNode(road.waypoints[i], currentHex.q, currentHex.r));
                                 this.render();
                             }
                         }
@@ -10964,10 +10963,7 @@ class HexCartographerView extends ItemView {
                             if (curQ !== currentHex.q || curR !== currentHex.r) {
                                 this.pushHistoryIfNeeded();
                                 this.riverSettings.insertAfter = this.riverDragIndex.idx; // dragged point becomes active
-                                this.riverDragIndex.group.forEach(i => {
-                                    river.waypoints[i].q = currentHex.q;
-                                    river.waypoints[i].r = currentHex.r;
-                                });
+                                this.riverDragIndex.group.forEach(i => movePathNode(river.waypoints[i], currentHex.q, currentHex.r));
                                 this.render();
                             }
                         }
@@ -11364,24 +11360,37 @@ class HexCartographerView extends ItemView {
         const mode = routeModeOf(path);
         if (!path.waypoints) return;
         for (const wp of path.waypoints) {
-            const corner = this.isCornerWp(wp);
-            if (mode === 'edge') {
-                if (!corner) {
-                    wp.homeCenter = { q: wp.q, r: wp.r }; // remember the source hex for a lossless trip back
-                    const p = this.hexToPixel(wp);
-                    const v = this.nearestVertAtPixel(p.x, p.y);
-                    wp.q = v.Q / 3; wp.r = v.R / 3;
-                }
-            } else if (corner) {
-                // Centre AND 'both': a corner that came from an edge conversion (has a matching
-                // homeCenter) goes back to its exact source centre -> cycling the modes never
-                // re-places the points. Only 'centre' also collapses a genuine corner (no valid
-                // homeCenter) to its nearest centre; 'both' keeps such manually-placed corners.
+            if (this.isCornerWp(wp)) {
+                if (mode === 'edge') continue; // already a corner, and its homeCenter is still needed
+                // A corner that came from an edge conversion (matching homeCenter) goes back to
+                // its exact source centre. A hand-placed one has no homeCenter; before 'centre'
+                // collapses it, its position is kept in homeCorner so the way back finds it.
                 const vQ = Math.round(wp.q * 3), vR = Math.round(wp.r * 3);
                 const home = wp.homeCenter;
                 const homeValid = home && hexCornerVerts(home).some(v => v.Q === vQ && v.R === vR);
                 if (homeValid) { wp.q = home.q; wp.r = home.r; delete wp.homeCenter; }
-                else if (mode === 'center') { const p = this.hexToPixel(wp); const h = this.pixelToHex(p.x, p.y); wp.q = h.q; wp.r = h.r; delete wp.homeCenter; }
+                else if (mode === 'center') {
+                    const p = this.hexToPixel(wp);
+                    const h = this.pixelToHex(p.x, p.y);
+                    wp.homeCorner = { q: wp.q, r: wp.r };
+                    wp.q = h.q; wp.r = h.r;
+                    delete wp.homeCenter;
+                }
+            } else {
+                if (mode === 'center') continue; // a centre stays a centre; its homeCorner waits
+                // Towards edge/both: a remembered corner comes back when it still belongs to this
+                // hex. Without one, only 'edge' has to pick a corner at all.
+                const hc = wp.homeCorner;
+                const hcQ = hc && Math.round(hc.q * 3), hcR = hc && Math.round(hc.r * 3);
+                const cornerValid = hc && hexCornerVerts(wp).some(v => v.Q === hcQ && v.R === hcR);
+                if (cornerValid) { wp.q = hc.q; wp.r = hc.r; delete wp.homeCorner; }
+                else if (mode === 'edge') {
+                    wp.homeCenter = { q: wp.q, r: wp.r }; // remember the source hex for a lossless trip back
+                    const p = this.hexToPixel(wp);
+                    const v = this.nearestVertAtPixel(p.x, p.y);
+                    wp.q = v.Q / 3; wp.r = v.R / 3;
+                    delete wp.homeCorner;
+                }
             }
         }
     }
